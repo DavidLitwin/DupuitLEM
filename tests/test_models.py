@@ -5,8 +5,9 @@ and are currently not recommended for use.
 Date: 8 Oct 2020
 """
 
+import numpy as np
 import xarray as xr
-from numpy.testing import assert_equal
+from numpy.testing import assert_equal, assert_array_equal
 
 from landlab import HexModelGrid, RasterModelGrid
 from landlab.components import (
@@ -288,3 +289,81 @@ def test_stream_power_run_model_subdivide():
     assert z[4] < 1.0
     assert_equal(z[4] - zb[4], 1.0)
     assert_equal(mdl.num_substeps, 5)
+
+
+def test_stream_power_restart_appends_output(tmpdir):
+    """
+    Test that restarting from an earlier output file appends to its history
+    (including when restart_file is the output path itself) and that times
+    continue from the last non-NaN saved time.
+    """
+
+    def build(grid, output):
+        gdp = GroundwaterDupuitPercolator(grid, recharge_rate=1e-4)
+        hm = HydrologySteadyStreamPower(grid, groundwater_model=gdp)
+        sp = FastscapeEroder(
+            grid,
+            K_sp=1e-10,
+            m_sp=1,
+            n_sp=1,
+            discharge_field="surface_water_area_norm__discharge",
+        )
+        ld = LinearDiffuser(grid, linear_diffusivity=1e-10)
+        rm = RegolithConstantThickness(grid, uplift_rate=1e-10)
+        return StreamPowerModel(
+            grid,
+            hydrology_model=hm,
+            diffusion_model=ld,
+            erosion_model=sp,
+            regolith_model=rm,
+            total_morphological_time=1e9,
+            output_dict=output,
+        )
+
+    mg = RasterModelGrid((3, 3), xy_spacing=10.0)
+    mg.set_status_at_node_on_edges(
+        right=mg.BC_NODE_IS_CLOSED,
+        top=mg.BC_NODE_IS_CLOSED,
+        left=mg.BC_NODE_IS_CLOSED,
+        bottom=mg.BC_NODE_IS_FIXED_VALUE,
+    )
+    mg.add_ones("node", "topographic__elevation")
+    mg.add_zeros("node", "aquifer_base__elevation")
+    mg.add_ones("node", "water_table__elevation")
+
+    output = {
+        "output_interval": 10,
+        "output_fields": [
+            "at_node:topographic__elevation",
+            "at_node:aquifer_base__elevation",
+            "at_node:water_table__elevation",
+        ],
+        "base_output_path": tmpdir.strpath + "test_",
+        "run_id": 0,
+    }
+    mdl = build(mg, output)
+    mdl.run_model()
+    path = mdl._output_path
+
+    with xr.open_dataset(path) as ds1:
+        ds1 = ds1.load()
+    n1 = ds1.sizes["time"]
+
+    # restart from the output file itself
+    mg2 = load_grid_from_dataset(ds1)
+    load_fields_from_dataset(ds1, mg2, last_non_nan=True)
+    output2 = dict(output, restart_file=path)
+    mdl2 = build(mg2, output2)
+    mdl2.run_model()
+
+    with xr.open_dataset(path) as ds2:
+        ds2 = ds2.load()
+    assert ds2.sizes["time"] == 2 * n1
+    # history untouched
+    assert_array_equal(
+        ds2["topographic__elevation"].isel(time=slice(0, n1)).values,
+        ds1["topographic__elevation"].values,
+    )
+    # times continue monotonically and new slots are filled
+    assert np.all(np.diff(ds2["time"].values) > 0)
+    assert not np.isnan(ds2["topographic__elevation"].isel(time=slice(n1, None))).any()

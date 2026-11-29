@@ -93,6 +93,64 @@ def initialize_output_dataset(mg, output, times):
     return ds
 
 
+def extend_output_dataset(restart_path, mg, output, dt_output, n_new):
+    """
+    Build an output Dataset that continues an earlier run.
+
+    The earlier output is loaded fully into memory (so the file may safely be
+    overwritten afterwards), trimmed to its last non-NaN time slot, and
+    followed by `n_new` NaN-filled slots whose times continue from the last
+    saved time at intervals of `dt_output`.
+
+    Parameters
+    ----------
+    restart_path : str
+        Path to the earlier output netcdf file.
+    mg : ModelGrid
+        Current grid (used for node coordinates, status and metadata)
+    output : dict
+        Output specification dictionary
+    dt_output : float
+        Time between output slots [s]
+    n_new : int
+        Number of new time slots to preallocate
+
+    Returns
+    -------
+    ds : xarray.Dataset
+        Old (trimmed) plus new time slots
+    n_old : int
+        Number of time slots that already hold data; the next write index.
+    """
+    names = [parse_output_field(f)[1] for f in output["output_fields"]]
+
+    ds_old = xr.load_dataset(restart_path)  # loads into memory and closes file
+    missing = [n for n in names if n not in ds_old.data_vars]
+    if missing:
+        raise KeyError(f"Restart file {restart_path} lacks output fields {missing}")
+    if ds_old.sizes["node"] != mg.number_of_nodes:
+        raise ValueError(
+            f"Restart file has {ds_old.sizes['node']} nodes but grid has "
+            f"{mg.number_of_nodes}"
+        )
+
+    last = _find_last_non_nan(ds_old, -1)
+    ds_old = ds_old.isel(time=slice(0, last % len(ds_old.time) + 1))
+    n_old = ds_old.sizes["time"]
+    t_last = float(ds_old["time"].values[-1])
+
+    new_times = t_last + (np.arange(n_new) + 1) * dt_output
+    ds_new = initialize_output_dataset(mg, output, new_times)
+
+    ds = xr.concat([ds_old[names], ds_new[names]], dim="time")
+    ds["x"] = ds_new["x"]
+    ds["y"] = ds_new["y"]
+    ds["status_at_node"] = ds_new["status_at_node"]
+    ds.attrs.update(ds_new.attrs)
+
+    return ds, n_old
+
+
 # ------------------------------------------------------------
 # Writing output
 # ------------------------------------------------------------
@@ -189,7 +247,7 @@ def load_fields_from_dataset(ds, mg, t_index=-1, last_non_nan=False):
         if "node" in ds[var].dims and var not in ("x", "y", "status_at_node"):
             mg.add_field(
                 var,
-                ds[var].isel(time=t_index).values,
+                ds[var].isel(time=t_index).values.copy(),
                 clobber=True,
             )
 

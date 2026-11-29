@@ -53,19 +53,20 @@ ksat_type: a way to specify that the hydraulic conductivity changes with depth
 
 
 -------
-Starting grid can be supplied as NETCDF4 created with landlab, 'grid.nc' with
-fields:
-- "topographic__elevation"
-- "water_table__elevation"
-- "aquifer_base__elevation"
-at node.
+To restart a run, set the optional parameter 'restart_file' to the path of the
+NETCDF4 output of an earlier run (e.g. data/stoch_sp_svm_<ID>.nc, relative to
+the folder the script runs in). The grid and the last non-NaN state of
+topographic__elevation, water_table__elevation and aquifer_base__elevation are
+loaded, and Tg is the *additional* time to run. The new output is appended to the
+saved history (times continue from the last saved time) and written to the
+usual output path, replacing the file atomically, so restart_file may be that
+same file. Keep a copy of it if you want to preserve the original.
 
 
 6 Dec 2021
 """
 #%%
 import os
-import glob
 import numpy as np
 import pandas
 
@@ -230,35 +231,32 @@ output["base_output_path"] = './data/stoch_sp_svm_' if not test_mode else './tes
 output["run_id"] = ID #make this task_id if multiple runs
 
 #initialize grid
-try:
-    paths = glob.glob('*.nc')
-    if len(paths) > 1:
-        print("more than one grid available. Using last in list")
-    nc_ds = xr.open_dataset(paths[-1])
-    grid = load_grid_from_dataset(nc_ds)
-    load_fields_from_dataset(nc_ds, grid, last_non_nan=True)
+restart_file = df_params.get('restart_file', None)
+if restart_file is not None and pandas.isna(restart_file):
+    restart_file = None
 
-    # allow user to override BCs if specified, otherwise keep saved grid status.  #TODO: saved grid status no longer a thing - load from field status_at_node
-    bc_dict = {'4':grid.BC_NODE_IS_CLOSED, '1':grid.BC_NODE_IS_FIXED_VALUE}
+if restart_file is not None:
+    # restart: any failure here should stop the run rather than start from scratch
+    with xr.open_dataset(restart_file) as nc_ds:
+        grid = load_grid_from_dataset(nc_ds)
+        load_fields_from_dataset(nc_ds, grid, last_non_nan=True)
+
+    # saved boundary status is loaded with the grid; BCs, if specified, overrides it
     if bc is not None:
+        bc_dict = {'4':grid.BC_NODE_IS_CLOSED, '1':grid.BC_NODE_IS_FIXED_VALUE}
         grid.set_status_at_node_on_edges(
                 right=bc_dict[bc[0]],
                 top=bc_dict[bc[1]],
                 left=bc_dict[bc[2]],
                 bottom=bc_dict[bc[3]],
         )
-    else:
-        grid.set_status_at_node_on_edges(
-        right=grid.BC_NODE_IS_CLOSED,
-        top=grid.BC_NODE_IS_CLOSED,
-        left=grid.BC_NODE_IS_FIXED_VALUE,
-        bottom=grid.BC_NODE_IS_CLOSED,
-        )
 
-    print("Using supplied initial grid")
+    # new output is appended after the history in restart_file
+    output["restart_file"] = restart_file
+    print("Restarting from last saved state in %s"%restart_file)
 
-except:
-    print("Initial grid not present or could not be read. Initializing new grid.")
+else:
+    print("No restart_file given. Initializing new grid.")
     Nx = df_params['Nx']
     try:
         Ny = df_params['Ny']

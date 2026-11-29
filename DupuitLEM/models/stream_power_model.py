@@ -5,11 +5,13 @@ Author: David Litwin
 
 26 May 2020
 """
+import os
 import numpy as np
 from tqdm import tqdm
 
 from DupuitLEM.io import (
     initialize_output_dataset,
+    extend_output_dataset,
     write_output_step,
 )
 import xarray as xr
@@ -72,6 +74,13 @@ class StreamPowerModel:
                     be saved.
                 id: int. The identifying number of the particular run. Output files
                     are saved to (base_path)-(id)/grid_(id).nc
+                restart_file: (optional) string. Path to the netcdf output of an
+                    earlier run. Its saved history (up to the last non-NaN
+                    time) is kept, and the new output is appended after it, with
+                    times continuing from the last saved time. The file written
+                    to (base_path)(id).nc is replaced atomically, so
+                    restart_file may be that same path. The grid and fields
+                    must be loaded from this file by the caller.
             Default: None
         steady_state_condition: dict
             Dictionary containing information for stopping model if a condition on
@@ -136,21 +145,36 @@ class StreamPowerModel:
 
     def _initialize_output(self):
         n_output = self.N // self.output_interval # + 1 ## TO DO: how to save final step if not on interval?
-
-        self.output_times = (
-            np.arange(n_output) * self.output_interval * self.dt_m
-        )
-
-        self._output_ds = initialize_output_dataset(
-            self._grid,
-            self.output,
-            self.output_times,
-        )
-
+        dt_output = self.output_interval * self.dt_m
         self._output_path = self.base_path + f"{self.id}.nc"
-        self._output_ds.to_netcdf(self._output_path, mode="w")
+        restart_file = self.output.get("restart_file", None)
 
-        self._output_index = 0
+        if restart_file:
+            self._output_ds, self._output_index = extend_output_dataset(
+                restart_file, self._grid, self.output, dt_output, n_output
+            )
+            self.output_times = self._output_ds["time"].values
+            self.verboseprint(
+                "Appending to %s after %d existing output steps"
+                % (restart_file, self._output_index)
+            )
+        else:
+            if os.path.exists(self._output_path):
+                print(
+                    "WARNING: %s exists and will be overwritten. Use "
+                    "restart_file to append instead." % self._output_path
+                )
+            self.output_times = np.arange(n_output) * dt_output
+            self._output_ds = initialize_output_dataset(
+                self._grid, self.output, self.output_times
+            )
+            self._output_index = 0
+
+        # write to temp file then replace, so an existing restart file is
+        # never left half-written
+        tmp_path = self._output_path + ".tmp"
+        self._output_ds.to_netcdf(tmp_path, mode="w")
+        os.replace(tmp_path, self._output_path)
 
 
     def run_step(self, dt_m, dt_m_max=None):
